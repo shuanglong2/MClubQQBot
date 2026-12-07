@@ -337,4 +337,3 @@ func needBindText() string { return "请先使用 /bind 姓名 学号 QQ号 绑�
 func bannedText() string { return "这个账号已停用, 不能提交或管理申请." }
 
 func failText() string { return "暂时无法处理, 请稍后再试." }
-
