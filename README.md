@@ -9,7 +9,7 @@
 | 路径 | 内容 |
 | --- | --- |
 | `Src` | Go 源码, 入口是 `Src/cmd/qqbot` |
-| `Docs` | 文档 |
+| `Docs` | API v2 开发笔记, 入口是 `Docs/README.md` |
 | `Res` | 资源文件 |
 | `Publish/linux-x64` | Linux x64 二进制 |
 
