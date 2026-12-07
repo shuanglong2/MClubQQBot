@@ -1,0 +1,193 @@
+name: CI
+
+on:
+  push:
+    paths-ignore:
+      - "Docs/**"
+  pull_request:
+    paths-ignore:
+      - "Docs/**"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: write
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CGO_ENABLED: "0"
+  GOAMD64: v1
+  GOCACHE: ${{ github.workspace }}/.gocache
+  GOMODCACHE: ${{ github.workspace }}/.gomodcache
+  GOPROXY: https://proxy.golang.org,direct
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: 检出
+        uses: actions/checkout@v7
+
+      - name: 安装 Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      - name: 缓存模块与构建
+        uses: actions/cache@v6
+        with:
+          path: |
+            .gomodcache
+            .gocache
+          key: go-${{ runner.os }}-${{ hashFiles('go.sum', 'go.mod') }}
+          restore-keys: |
+            go-${{ runner.os }}-
+
+      - name: 显示 Go
+        run: go version
+
+      - name: 检查格式
+        run: |
+          unformatted="$(gofmt -l Src)"
+          if [ -n "$unformatted" ]; then
+            echo "需要 gofmt:"
+            echo "$unformatted"
+            gofmt -d Src
+            exit 1
+          fi
+          echo "gofmt 通过"
+
+      - name: 整理模块文件
+        id: tidy
+        run: |
+          go mod tidy
+          if [ -n "$(git status --porcelain -- go.mod go.sum)" ]; then
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: 准备模块产物
+        if: steps.tidy.outputs.changed == 'true'
+        run: |
+          mkdir -p "${RUNNER_TEMP}/gomod"
+          cp go.mod "${RUNNER_TEMP}/gomod/go.mod"
+          if [ -f go.sum ]; then
+            cp go.sum "${RUNNER_TEMP}/gomod/go.sum"
+          fi
+
+      - name: 上传 go.mod 与 go.sum
+        if: steps.tidy.outputs.changed == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: go-mod
+          path: ${{ runner.temp }}/gomod
+          if-no-files-found: error
+
+      - name: 要求提交模块文件
+        if: steps.tidy.outputs.changed == 'true'
+        run: |
+          echo "go.mod 或 go.sum 与仓库不一致. 请下载 artifact go-mod 后提交."
+          git status --porcelain -- go.mod go.sum
+          exit 1
+
+      - name: 检查代码
+        run: |
+          go vet ./...
+          echo "go vet 通过"
+
+      - name: 测试
+        run: go test ./...
+
+      - name: 竞态测试
+        env:
+          CGO_ENABLED: "1"
+        run: go test -race ./...
+
+      - name: staticcheck
+        run: |
+          mkdir -p .bin
+          GOBIN="${GITHUB_WORKSPACE}/.bin" go install honnef.co/go/tools/cmd/staticcheck@v0.8.2
+          .bin/staticcheck ./...
+          echo "staticcheck 通过"
+          if [ -n "$(git status --porcelain -- go.mod go.sum)" ]; then
+            echo "staticcheck 改动了模块文件"
+            exit 1
+          fi
+
+      - name: 编译 linux-x64
+        run: |
+          built="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          version="dev"
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            version="${GITHUB_REF_NAME}"
+          fi
+          meta="-X github.com/shuanglong2/MClubQQBot/Src/internal/buildinfo.Version=${version} -X github.com/shuanglong2/MClubQQBot/Src/internal/buildinfo.Commit=${GITHUB_SHA} -X github.com/shuanglong2/MClubQQBot/Src/internal/buildinfo.Built=${built}"
+          mkdir -p Publish/linux-x64
+          GOOS=linux GOARCH=amd64 go build -trimpath \
+            -ldflags="-s -w -buildid= ${meta}" \
+            -o Publish/linux-x64/qqbot ./Src/cmd/qqbot
+
+      - name: 检查编译结果
+        run: |
+          test -x Publish/linux-x64/qqbot
+          file Publish/linux-x64/qqbot | tee "${RUNNER_TEMP}/linux-file.txt"
+          grep -q 'stripped' "${RUNNER_TEMP}/linux-file.txt"
+          go version -m Publish/linux-x64/qqbot | tee "${RUNNER_TEMP}/linux-version.txt" | grep -q "GOAMD64=v1"
+          ls -l Publish/linux-x64/qqbot | tee "${RUNNER_TEMP}/size.txt"
+          Publish/linux-x64/qqbot version | tee "${RUNNER_TEMP}/smoke.txt"
+          grep -q '^qqbot ' "${RUNNER_TEMP}/smoke.txt"
+
+      - name: 记录体积
+        run: |
+          {
+            echo "### 编译结果"
+            echo ""
+            echo '```'
+            cat "${RUNNER_TEMP}/size.txt"
+            echo '```'
+            echo "构建信息:"
+            echo '```'
+            cat "${RUNNER_TEMP}/linux-version.txt"
+            echo '```'
+            echo "版本命令:"
+            echo '```'
+            cat "${RUNNER_TEMP}/smoke.txt"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: 上传编译结果
+        uses: actions/upload-artifact@v7
+        with:
+          name: Publish
+          path: Publish/linux-x64/qqbot
+          if-no-files-found: error
+
+  prune-cache:
+    needs: build
+    if: success()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: 检出
+        uses: actions/checkout@v7
+
+      - name: 移除无用缓存
+        env:
+          GH_TOKEN: ${{ github.token }}
+          KEEP: go-${{ runner.os }}-${{ hashFiles('go.sum', 'go.mod') }}
+        run: |
+          gh api --paginate "/repos/${GITHUB_REPOSITORY}/actions/caches?per_page=100" \
+            --jq '.actions_caches[] | [.id, .key] | @tsv' |
+            while IFS="$(printf '\t')" read -r id key; do
+              if [ -z "$id" ] || [ "$key" = "$KEEP" ]; then
+                continue
+              fi
+              echo "delete ${id} ${key}"
+              gh api --method DELETE "/repos/${GITHUB_REPOSITORY}/actions/caches/${id}"
+            done

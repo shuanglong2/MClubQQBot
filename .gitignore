@@ -1,0 +1,16 @@
+/.gocache/
+/.gomodcache/
+/.bin/
+
+/Publish/*
+!/Publish/linux-x64/
+/Publish/linux-x64/*
+!/Publish/linux-x64/.gitkeep
+
+*.exe
+*.test
+*.out
+
+cred.env
+cred.env.txt
+.env
