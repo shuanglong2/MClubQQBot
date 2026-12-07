@@ -14,16 +14,16 @@ import (
 
 const helpText = `维修服务
 
-先绑定姓名和学号, 再提交申请. 社团成员在网站上接取, 这里只管理你自己的申请.
+先绑定姓名, 学号和 QQ 号, 再提交申请. 社团成员在网站上接取, 这里只管理你自己的申请.
 
 /help
   查看命令和流程
-/bind 姓名 学号
-  绑定当前账号. 学号是最后一段
+/bind 姓名 学号 QQ号
+  绑定当前账号. 学号是 6 到 15 位数字, QQ 号是 7 到 15 位数字
 /apply 故障描述
-  提交申请, 返回编号
+  提交申请
 /check
-  查看未完成的申请
+  查看未完成的申请, 编号在查询结果里
 /done 编号
   确认自己的申请已完成
 /delete 编号
@@ -31,8 +31,11 @@ const helpText = `维修服务
 
 流程: 绑定, 申请, 等待接取, 维修完成后 /done. 还未完成时也可以 /delete 取消.`
 
-// Handle 根据发言返回要回复的文本. 数据库出错时 reply 仍可发给用户, err 供日志使用.
-func Handle(st *store.Store, qqid, text string) (string, error) {
+const checkRule = "────────"
+
+// Handle 根据发言返回要回复的文本. openid 是平台下发的用户标识, 不是 QQ 号.
+// 数据库出错时 reply 仍可发给用户, err 供日志使用.
+func Handle(st *store.Store, openid, text string) (string, error) {
 	cmd, rest := split(text)
 	switch cmd {
 	case "":
@@ -40,15 +43,15 @@ func Handle(st *store.Store, qqid, text string) (string, error) {
 	case "help":
 		return helpText, nil
 	case "bind":
-		return bind(st, qqid, rest)
+		return bind(st, openid, rest)
 	case "apply":
-		return apply(st, qqid, rest)
+		return apply(st, openid, rest)
 	case "check":
-		return check(st, qqid)
+		return check(st, openid)
 	case "done":
-		return closeJob(st, qqid, rest, store.ArchiveDone, "已标记完成")
+		return closeJob(st, openid, rest, store.ArchiveDone, "已标记完成")
 	case "delete":
-		return closeJob(st, qqid, rest, store.ArchiveDeleted, "已取消")
+		return closeJob(st, openid, rest, store.ArchiveDeleted, "已取消")
 	default:
 		return "没有这个命令. 发送 /help 查看用法.", nil
 	}
@@ -66,77 +69,91 @@ func SelfTest() error {
 		return err
 	}
 	defer st.Close()
-	const qqid = "selftest-user"
-	reply, err := Handle(st, qqid, "/apply 屏幕不亮")
+	const openid = "selftest-user"
+	reply, err := Handle(st, openid, "/apply 屏幕不亮")
 	if err != nil || !strings.Contains(reply, "请先使用 /bind") {
 		return fmt.Errorf("未绑定申请: %s %v", reply, err)
 	}
-	reply, err = Handle(st, qqid, "/bind 张三 20210001")
+	reply, err = Handle(st, openid, "/bind 张三 20210001 10000001")
 	if err != nil || !strings.Contains(reply, "已绑定") {
 		return fmt.Errorf("绑定: %s %v", reply, err)
 	}
-	reply, err = Handle(st, qqid, "/apply 屏幕不亮")
-	if err != nil || !strings.Contains(reply, "未接取") {
+	reply, err = Handle(st, openid, "/apply 屏幕不亮")
+	if err != nil || reply != "添加成功." {
 		return fmt.Errorf("申请: %s %v", reply, err)
 	}
-	id := idFromReply(reply)
-	if id == "" {
-		return fmt.Errorf("申请没有编号: %s", reply)
+	id, err := latestID(st, openid)
+	if err != nil {
+		return err
 	}
-	reply, err = Handle(st, qqid, "/check")
-	if err != nil || !strings.Contains(reply, "未接取") || !strings.Contains(reply, id) {
+	reply, err = Handle(st, openid, "/check")
+	if err != nil || !strings.Contains(reply, "未接取") || !strings.Contains(reply, id) || !strings.Contains(reply, checkRule) {
 		return fmt.Errorf("查询: %s %v", reply, err)
 	}
 	reply, err = Handle(st, "other", "/done "+id)
 	if err != nil || !strings.Contains(reply, "请先使用 /bind") {
 		return fmt.Errorf("他人未绑定: %s %v", reply, err)
 	}
-	if _, err := Handle(st, "other", "/bind 李四 20210002"); err != nil {
+	if _, err := Handle(st, "other", "/bind 李四 20210002 10000002"); err != nil {
 		return err
 	}
 	reply, err = Handle(st, "other", "/done "+id)
 	if err != nil || !strings.Contains(reply, "只能处理自己提交的申请") {
 		return fmt.Errorf("他人完成: %s %v", reply, err)
 	}
-	reply, err = Handle(st, qqid, "/done "+id)
+	reply, err = Handle(st, openid, "/done "+id)
 	if err != nil || !strings.Contains(reply, "已标记完成") {
 		return fmt.Errorf("完成: %s %v", reply, err)
 	}
-	reply, err = Handle(st, qqid, "/apply 键盘失灵")
+	reply, err = Handle(st, openid, "/apply 键盘失灵")
+	if err != nil || reply != "添加成功." {
+		return fmt.Errorf("再次申请: %s %v", reply, err)
+	}
+	id, err = latestID(st, openid)
 	if err != nil {
 		return err
 	}
-	id = idFromReply(reply)
-	reply, err = Handle(st, qqid, "/delete "+id)
+	reply, err = Handle(st, openid, "/delete "+id)
 	if err != nil || !strings.Contains(reply, "已取消") {
 		return fmt.Errorf("取消: %s %v", reply, err)
 	}
-	reply, err = Handle(st, qqid, "/check")
+	reply, err = Handle(st, openid, "/check")
 	if err != nil || !strings.Contains(reply, "没有未完成的申请") {
 		return fmt.Errorf("清空后查询: %s %v", reply, err)
 	}
 	return nil
 }
 
-func bind(st *store.Store, qqid, rest string) (string, error) {
-	name, nnuid, ok := splitBind(rest)
-	if !ok {
-		return "用法: /bind 姓名 学号", nil
+func latestID(st *store.Store, openid string) (string, error) {
+	jobs, err := st.OpenJobs(openid)
+	if err != nil || len(jobs) == 0 {
+		return "", fmt.Errorf("没有申请: %v", err)
 	}
-	created, err := st.Bind(qqid, name, nnuid)
+	return jobs[0].UUID, nil
+}
+
+func bind(st *store.Store, openid, rest string) (string, error) {
+	name, nnuid, qqid, ok := splitBind(rest)
+	if !ok {
+		return "用法: /bind 姓名 学号 QQ号", nil
+	}
+	created, err := st.Bind(openid, qqid, name, nnuid)
 	if errors.Is(err, store.ErrBanned) {
 		return bannedText(), nil
+	}
+	if errors.Is(err, store.ErrQQUsed) {
+		return "这个 QQ 号已经绑定在别的账号上.", nil
 	}
 	if err != nil {
 		return failText(), err
 	}
 	if created {
-		return fmt.Sprintf("已绑定 %s, 学号 %s.", name, nnuid), nil
+		return fmt.Sprintf("已绑定 %s, 学号 %s, QQ %d.", name, nnuid, qqid), nil
 	}
-	return fmt.Sprintf("已更新绑定 %s, 学号 %s.", name, nnuid), nil
+	return fmt.Sprintf("已更新绑定 %s, 学号 %s, QQ %d.", name, nnuid, qqid), nil
 }
 
-func apply(st *store.Store, qqid, rest string) (string, error) {
+func apply(st *store.Store, openid, rest string) (string, error) {
 	data := strings.TrimSpace(rest)
 	if data == "" || utf8.RuneCountInString(data) > 500 {
 		return "用法: /apply 故障描述", nil
@@ -145,7 +162,7 @@ func apply(st *store.Store, qqid, rest string) (string, error) {
 	if err != nil {
 		return failText(), err
 	}
-	err = st.Apply(qqid, id, data)
+	err = st.Apply(openid, id, data)
 	if errors.Is(err, store.ErrNotBound) {
 		return needBindText(), nil
 	}
@@ -155,11 +172,11 @@ func apply(st *store.Store, qqid, rest string) (string, error) {
 	if err != nil {
 		return failText(), err
 	}
-	return fmt.Sprintf("已记下申请\n编号: %s\n状态: 未接取", id), nil
+	return "添加成功.", nil
 }
 
-func check(st *store.Store, qqid string) (string, error) {
-	jobs, err := st.OpenJobs(qqid)
+func check(st *store.Store, openid string) (string, error) {
+	jobs, err := st.OpenJobs(openid)
 	if errors.Is(err, store.ErrNotBound) {
 		return needBindText(), nil
 	}
@@ -182,21 +199,22 @@ func check(st *store.Store, qqid string) (string, error) {
 		if job.Taken {
 			status = "进行中"
 		}
-		fmt.Fprintf(&b, "\n编号: %s\n状态: %s", job.UUID, status)
+		fmt.Fprintf(&b, "\n%s\n编号: %s\n状态: %s", checkRule, job.UUID, status)
 		if job.Member != "" {
 			fmt.Fprintf(&b, "\n接取人: %s", job.Member)
 		}
 		fmt.Fprintf(&b, "\n内容: %s", shorten(job.Data, 80))
 	}
+	fmt.Fprintf(&b, "\n%s", checkRule)
 	return b.String(), nil
 }
 
-func closeJob(st *store.Store, qqid, rest string, typ int, verb string) (string, error) {
+func closeJob(st *store.Store, openid, rest string, typ int, verb string) (string, error) {
 	id := strings.TrimSpace(rest)
 	if !validUUID(id) {
 		return "用法: 命令后面跟申请编号.", nil
 	}
-	err := st.CloseJob(qqid, id, typ)
+	err := st.CloseJob(openid, id, typ)
 	switch {
 	case errors.Is(err, store.ErrNotBound):
 		return needBindText(), nil
@@ -228,17 +246,21 @@ func split(text string) (string, string) {
 	return strings.ToLower(cmd), strings.TrimSpace(rest)
 }
 
-func splitBind(rest string) (name, nnuid string, ok bool) {
+func splitBind(rest string) (name, nnuid string, qqid int64, ok bool) {
 	parts := strings.Fields(rest)
-	if len(parts) < 2 {
-		return "", "", false
+	if len(parts) < 3 {
+		return "", "", 0, false
 	}
-	nnuid = parts[len(parts)-1]
-	name = strings.Join(parts[:len(parts)-1], " ")
+	qqid, ok = validQQ(parts[len(parts)-1])
+	if !ok {
+		return "", "", 0, false
+	}
+	nnuid = parts[len(parts)-2]
+	name = strings.Join(parts[:len(parts)-2], " ")
 	if !validName(name) || !validNNUID(nnuid) {
-		return "", "", false
+		return "", "", 0, false
 	}
-	return name, nnuid, true
+	return name, nnuid, qqid, true
 }
 
 func validName(name string) bool {
@@ -247,11 +269,26 @@ func validName(name string) bool {
 }
 
 func validNNUID(id string) bool {
-	if len(id) < 4 || len(id) > 32 {
+	return digits(id, 6, 15)
+}
+
+func validQQ(id string) (int64, bool) {
+	if len(id) < 7 || len(id) > 15 || id[0] == '0' || !digits(id, 7, 15) {
+		return 0, false
+	}
+	var n int64
+	for _, r := range id {
+		n = n*10 + int64(r-'0')
+	}
+	return n, true
+}
+
+func digits(id string, min, max int) bool {
+	if len(id) < min || len(id) > max {
 		return false
 	}
 	for _, r := range id {
-		if (r < '0' || r > '9') && (r < 'a' || r > 'z') && (r < 'A' || r > 'Z') {
+		if r < '0' || r > '9' {
 			return false
 		}
 	}
@@ -295,19 +332,9 @@ func shorten(s string, n int) string {
 	return string(r[:n]) + "..."
 }
 
-func needBindText() string { return "请先使用 /bind 姓名 学号 绑定." }
+func needBindText() string { return "请先使用 /bind 姓名 学号 QQ号 绑定." }
 
 func bannedText() string { return "这个账号已停用, 不能提交或管理申请." }
 
 func failText() string { return "暂时无法处理, 请稍后再试." }
 
-func idFromReply(reply string) string {
-	const mark = "编号: "
-	i := strings.Index(reply, mark)
-	if i < 0 {
-		return ""
-	}
-	rest := reply[i+len(mark):]
-	line, _, _ := strings.Cut(rest, "\n")
-	return strings.TrimSpace(line)
-}

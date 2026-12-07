@@ -4,6 +4,7 @@ package store
 import (
 	"database/sql"
 	"errors"
+	"fmt"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -30,13 +31,16 @@ var (
 	ErrNotOwner = errors.New("not owner")
 	// ErrClosed 表示编号已经进了归档.
 	ErrClosed = errors.New("closed")
+	// ErrQQUsed 表示这个 QQ 号已经绑在别的 openid 上.
+	ErrQQUsed = errors.New("qq used")
 )
 
 // User 是 Users.db 里的一行.
 type User struct {
-	QQID   string
+	QQID   int64
 	NNUID  string
 	Name   string
+	OpenID string
 	Enable bool
 	Total  int
 	Durs   int
@@ -45,7 +49,7 @@ type User struct {
 // Job 是 Jobs.db 里的一行.
 type Job struct {
 	UUID   string
-	QQID   string
+	QQID   int64
 	NNUID  string
 	Name   string
 	Data   string
@@ -66,9 +70,10 @@ func Open(dir string) (*Store, error) {
 		return nil, err
 	}
 	users, err := openDB(filepath.Join(dir, "Users.db"), `CREATE TABLE IF NOT EXISTS users (
-  QQID TEXT PRIMARY KEY,
+  QQID INTEGER PRIMARY KEY,
   NNUID TEXT NOT NULL,
   Name TEXT NOT NULL,
+  OpenID TEXT NOT NULL UNIQUE,
   Enable INTEGER NOT NULL DEFAULT 1,
   Total INTEGER NOT NULL DEFAULT 0,
   Durs INTEGER NOT NULL DEFAULT 0
@@ -76,9 +81,13 @@ func Open(dir string) (*Store, error) {
 	if err != nil {
 		return nil, err
 	}
+	if err := requireInteger(users, "users", "QQID"); err != nil {
+		_ = users.Close()
+		return nil, err
+	}
 	jobs, err := openDB(filepath.Join(dir, "Jobs.db"), `CREATE TABLE IF NOT EXISTS jobs (
   UUID TEXT PRIMARY KEY,
-  QQID TEXT NOT NULL,
+  QQID INTEGER NOT NULL,
   NNUID TEXT NOT NULL,
   Name TEXT NOT NULL,
   Data TEXT NOT NULL,
@@ -89,6 +98,11 @@ func Open(dir string) (*Store, error) {
 		_ = users.Close()
 		return nil, err
 	}
+	if err := requireInteger(jobs, "jobs", "QQID"); err != nil {
+		_ = jobs.Close()
+		_ = users.Close()
+		return nil, err
+	}
 	if _, err := jobs.Exec(`CREATE INDEX IF NOT EXISTS jobs_qqid ON jobs (QQID)`); err != nil {
 		_ = jobs.Close()
 		_ = users.Close()
@@ -96,7 +110,7 @@ func Open(dir string) (*Store, error) {
 	}
 	archive, err := openDB(filepath.Join(dir, "Archive.db"), `CREATE TABLE IF NOT EXISTS archive (
   UUID TEXT PRIMARY KEY,
-  QQID TEXT NOT NULL,
+  QQID INTEGER NOT NULL,
   NNUID TEXT NOT NULL,
   Name TEXT NOT NULL,
   Data TEXT NOT NULL,
@@ -104,6 +118,12 @@ func Open(dir string) (*Store, error) {
   Type INTEGER NOT NULL
 )`)
 	if err != nil {
+		_ = jobs.Close()
+		_ = users.Close()
+		return nil, err
+	}
+	if err := requireInteger(archive, "archive", "QQID"); err != nil {
+		_ = archive.Close()
 		_ = jobs.Close()
 		_ = users.Close()
 		return nil, err
@@ -128,12 +148,17 @@ func (s *Store) Close() error {
 	return errors.Join(s.users.Close(), s.jobs.Close(), s.archive.Close())
 }
 
-// Bind 写入或更新姓名和学号. 已停用的账号不能改.
-func (s *Store) Bind(qqid, name, nnuid string) (created bool, err error) {
+// Bind 把 openid 和访客填写的 QQ 号绑在一起, 并写入姓名和学号. 已停用的账号不能改.
+// 同一个 openid 再次绑定时可以更换 QQ 号, 未完成申请的 QQID 跟着改. 已归档的不改.
+func (s *Store) Bind(openid string, qqid int64, name, nnuid string) (created bool, err error) {
+	var oldQQ int64
 	var enable int
-	err = s.users.QueryRow(`SELECT Enable FROM users WHERE QQID = ?`, qqid).Scan(&enable)
+	err = s.users.QueryRow(`SELECT QQID, Enable FROM users WHERE OpenID = ?`, openid).Scan(&oldQQ, &enable)
 	if errors.Is(err, sql.ErrNoRows) {
-		_, err = s.users.Exec(`INSERT INTO users (QQID, NNUID, Name, Enable, Total, Durs) VALUES (?, ?, ?, 1, 0, 0)`, qqid, nnuid, name)
+		if err := s.qqFree(qqid); err != nil {
+			return false, err
+		}
+		_, err = s.users.Exec(`INSERT INTO users (QQID, NNUID, Name, OpenID, Enable, Total, Durs) VALUES (?, ?, ?, ?, 1, 0, 0)`, qqid, nnuid, name, openid)
 		return true, err
 	}
 	if err != nil {
@@ -142,16 +167,37 @@ func (s *Store) Bind(qqid, name, nnuid string) (created bool, err error) {
 	if enable == 0 {
 		return false, ErrBanned
 	}
-	_, err = s.users.Exec(`UPDATE users SET NNUID = ?, Name = ? WHERE QQID = ?`, nnuid, name, qqid)
+	if oldQQ != qqid {
+		if err := s.qqFree(qqid); err != nil {
+			return false, err
+		}
+		if _, err := s.jobs.Exec(`UPDATE jobs SET QQID = ? WHERE QQID = ?`, qqid, oldQQ); err != nil {
+			return false, err
+		}
+		_, err = s.users.Exec(`UPDATE users SET QQID = ?, NNUID = ?, Name = ? WHERE OpenID = ?`, qqid, nnuid, name, openid)
+		return false, err
+	}
+	_, err = s.users.Exec(`UPDATE users SET NNUID = ?, Name = ? WHERE OpenID = ?`, nnuid, name, openid)
 	return false, err
 }
 
-// User 读取绑定. 没有记录时返回 ErrNotBound.
-func (s *Store) User(qqid string) (User, error) {
+func (s *Store) qqFree(qqid int64) error {
+	var n int
+	if err := s.users.QueryRow(`SELECT COUNT(*) FROM users WHERE QQID = ?`, qqid).Scan(&n); err != nil {
+		return err
+	}
+	if n > 0 {
+		return ErrQQUsed
+	}
+	return nil
+}
+
+// User 按平台 openid 读取绑定. 没有记录时返回 ErrNotBound.
+func (s *Store) User(openid string) (User, error) {
 	var u User
 	var enable int
-	err := s.users.QueryRow(`SELECT QQID, NNUID, Name, Enable, Total, Durs FROM users WHERE QQID = ?`, qqid).
-		Scan(&u.QQID, &u.NNUID, &u.Name, &enable, &u.Total, &u.Durs)
+	err := s.users.QueryRow(`SELECT QQID, NNUID, Name, OpenID, Enable, Total, Durs FROM users WHERE OpenID = ?`, openid).
+		Scan(&u.QQID, &u.NNUID, &u.Name, &u.OpenID, &enable, &u.Total, &u.Durs)
 	if errors.Is(err, sql.ErrNoRows) {
 		return User{}, ErrNotBound
 	}
@@ -163,8 +209,8 @@ func (s *Store) User(qqid string) (User, error) {
 }
 
 // Apply 新增一条未接取的申请, 并增加总任务数和未完成数.
-func (s *Store) Apply(qqid, id, data string) error {
-	u, err := s.User(qqid)
+func (s *Store) Apply(openid, id, data string) error {
+	u, err := s.User(openid)
 	if err != nil {
 		return err
 	}
@@ -180,15 +226,15 @@ func (s *Store) Apply(qqid, id, data string) error {
 }
 
 // OpenJobs 返回这个账号还未归档的申请, 后提交的在前.
-func (s *Store) OpenJobs(qqid string) ([]Job, error) {
-	u, err := s.User(qqid)
+func (s *Store) OpenJobs(openid string) ([]Job, error) {
+	u, err := s.User(openid)
 	if err != nil {
 		return nil, err
 	}
 	if !u.Enable {
 		return nil, ErrBanned
 	}
-	rows, err := s.jobs.Query(`SELECT UUID, QQID, NNUID, Name, Data, Member, Taken FROM jobs WHERE QQID = ? ORDER BY rowid DESC`, qqid)
+	rows, err := s.jobs.Query(`SELECT UUID, QQID, NNUID, Name, Data, Member, Taken FROM jobs WHERE QQID = ? ORDER BY rowid DESC`, u.QQID)
 	if err != nil {
 		return nil, err
 	}
@@ -207,8 +253,9 @@ func (s *Store) OpenJobs(qqid string) ([]Job, error) {
 }
 
 // CloseJob 把进行中的申请移到归档. typ 用 ArchiveDone 或 ArchiveDeleted.
-func (s *Store) CloseJob(qqid, id string, typ int) error {
-	u, err := s.User(qqid)
+// 只有申请上的 QQ 号等于这个 openid 当前绑定的 QQ 号时才能操作.
+func (s *Store) CloseJob(openid, id string, typ int) error {
+	u, err := s.User(openid)
 	if err != nil {
 		return err
 	}
@@ -231,7 +278,7 @@ func (s *Store) CloseJob(qqid, id string, typ int) error {
 	if err != nil {
 		return err
 	}
-	if job.QQID != qqid {
+	if job.QQID != u.QQID {
 		return ErrNotOwner
 	}
 	if _, err := s.archive.Exec(`INSERT INTO archive (UUID, QQID, NNUID, Name, Data, Member, Type) VALUES (?, ?, ?, ?, ?, ?, ?)`,
@@ -241,7 +288,7 @@ func (s *Store) CloseJob(qqid, id string, typ int) error {
 	if _, err := s.jobs.Exec(`DELETE FROM jobs WHERE UUID = ?`, id); err != nil {
 		return err
 	}
-	_, err = s.users.Exec(`UPDATE users SET Durs = Durs - 1 WHERE QQID = ? AND Durs > 0`, qqid)
+	_, err = s.users.Exec(`UPDATE users SET Durs = Durs - 1 WHERE QQID = ? AND Durs > 0`, u.QQID)
 	return err
 }
 
@@ -249,6 +296,30 @@ func (s *Store) CloseJob(qqid, id string, typ int) error {
 func (s *Store) SetTaken(uuid, member string) error {
 	_, err := s.jobs.Exec(`UPDATE jobs SET Taken = 1, Member = ? WHERE UUID = ?`, member, uuid)
 	return err
+}
+
+func requireInteger(db *sql.DB, table, column string) error {
+	rows, err := db.Query(`SELECT name, type FROM pragma_table_info('` + table + `')`)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var name, typ string
+		if err := rows.Scan(&name, &typ); err != nil {
+			return err
+		}
+		if name == column {
+			if !strings.EqualFold(typ, "INTEGER") {
+				return fmt.Errorf("%s.%s 不是整数, 请删除旧的 Users.db, Jobs.db 和 Archive.db 后再启动", table, column)
+			}
+			return rows.Err()
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	return fmt.Errorf("%s 缺少 %s", table, column)
 }
 
 func sqliteDSN(path string) string {
