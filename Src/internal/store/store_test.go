@@ -57,7 +57,7 @@ func TestVisitorFlow(t *testing.T) {
 	if err != nil || len(jobs) != 1 || jobs[0].Taken || jobs[0].Data != "屏幕不亮" {
 		t.Fatalf("jobs %+v err %v", jobs, err)
 	}
-	if _, err := s.db.Exec(`UPDATE jobsdb.jobs SET Taken = 1, Member = ? WHERE UUID = ?`, "李四", id); err != nil {
+	if err := s.SetTaken(id, "李四"); err != nil {
 		t.Fatal(err)
 	}
 	jobs, err = s.OpenJobs("u1")
@@ -97,14 +97,14 @@ func TestVisitorFlow(t *testing.T) {
 		t.Fatal(err)
 	}
 	var typ int
-	if err := s.db.QueryRow(`SELECT Type FROM archivedb.archive WHERE UUID = ?`, id2).Scan(&typ); err != nil {
+	if err := s.archive.QueryRow(`SELECT Type FROM archive WHERE UUID = ?`, id2).Scan(&typ); err != nil {
 		t.Fatal(err)
 	}
 	if typ != ArchiveDeleted {
 		t.Fatalf("type %d", typ)
 	}
 
-	if _, err := s.db.Exec(`UPDATE users SET Enable = 0 WHERE QQID = ?`, "u1"); err != nil {
+	if _, err := s.users.Exec(`UPDATE users SET Enable = 0 WHERE QQID = ?`, "u1"); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := s.Bind("u1", "张三", "20210001"); !errors.Is(err, ErrBanned) {

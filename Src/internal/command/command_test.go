@@ -62,7 +62,7 @@ func TestCheckTaken(t *testing.T) {
 		t.Fatal(err)
 	}
 	id := idFromReply(reply)
-	if _, err := st.DB().Exec(`UPDATE jobsdb.jobs SET Taken = 1, Member = ? WHERE UUID = ?`, "李四", id); err != nil {
+	if err := st.SetTaken(id, "李四"); err != nil {
 		t.Fatal(err)
 	}
 	reply, err = Handle(st, "u1", "/check")
