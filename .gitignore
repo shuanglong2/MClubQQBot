@@ -6,6 +6,14 @@
 !/Publish/linux-x64/
 /Publish/linux-x64/*
 !/Publish/linux-x64/.gitkeep
+!/Publish/windows-x64/
+/Publish/windows-x64/*
+!/Publish/windows-x64/.gitkeep
+
+/Bin/*
+!/Bin/.gitkeep
+
+qqbot.env
 
 *.exe
 *.test

@@ -120,7 +120,7 @@ jobs:
             exit 1
           fi
 
-      - name: 编译 linux-x64
+      - name: 编译 linux-x64 与 windows-x64
         run: |
           built="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
           version="dev"
@@ -128,20 +128,29 @@ jobs:
             version="${GITHUB_REF_NAME}"
           fi
           meta="-X github.com/shuanglong2/MClubQQBot/Src/internal/buildinfo.Version=${version} -X github.com/shuanglong2/MClubQQBot/Src/internal/buildinfo.Commit=${GITHUB_SHA} -X github.com/shuanglong2/MClubQQBot/Src/internal/buildinfo.Built=${built}"
-          mkdir -p Publish/linux-x64
+          mkdir -p Publish/linux-x64 Publish/windows-x64
           GOOS=linux GOARCH=amd64 go build -trimpath \
             -ldflags="-s -w -buildid= ${meta}" \
             -o Publish/linux-x64/qqbot ./Src/cmd/qqbot
+          GOOS=windows GOARCH=amd64 go build -trimpath \
+            -ldflags="-s -w -buildid= ${meta}" \
+            -o Publish/windows-x64/qqbot.exe ./Src/cmd/qqbot
 
       - name: 检查编译结果
         run: |
           test -x Publish/linux-x64/qqbot
+          test -f Publish/windows-x64/qqbot.exe
           file Publish/linux-x64/qqbot | tee "${RUNNER_TEMP}/linux-file.txt"
           grep -q 'stripped' "${RUNNER_TEMP}/linux-file.txt"
+          file Publish/windows-x64/qqbot.exe | tee "${RUNNER_TEMP}/windows-file.txt"
+          grep -q 'PE32+' "${RUNNER_TEMP}/windows-file.txt"
           go version -m Publish/linux-x64/qqbot | tee "${RUNNER_TEMP}/linux-version.txt" | grep -q "GOAMD64=v1"
-          ls -l Publish/linux-x64/qqbot | tee "${RUNNER_TEMP}/size.txt"
+          go version -m Publish/windows-x64/qqbot.exe | tee "${RUNNER_TEMP}/windows-version.txt" | grep -q "GOOS=windows"
+          ls -l Publish/linux-x64/qqbot Publish/windows-x64/qqbot.exe | tee "${RUNNER_TEMP}/size.txt"
           Publish/linux-x64/qqbot version | tee "${RUNNER_TEMP}/smoke.txt"
           grep -q '^qqbot ' "${RUNNER_TEMP}/smoke.txt"
+          Publish/linux-x64/qqbot selftest | tee "${RUNNER_TEMP}/selftest.txt"
+          grep -q 'selftest ok' "${RUNNER_TEMP}/selftest.txt"
 
       - name: 记录体积
         run: |
@@ -151,13 +160,21 @@ jobs:
             echo '```'
             cat "${RUNNER_TEMP}/size.txt"
             echo '```'
-            echo "构建信息:"
+            echo "Linux 构建信息:"
             echo '```'
             cat "${RUNNER_TEMP}/linux-version.txt"
+            echo '```'
+            echo "Windows 构建信息:"
+            echo '```'
+            cat "${RUNNER_TEMP}/windows-version.txt"
             echo '```'
             echo "版本命令:"
             echo '```'
             cat "${RUNNER_TEMP}/smoke.txt"
+            echo '```'
+            echo "自检:"
+            echo '```'
+            cat "${RUNNER_TEMP}/selftest.txt"
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 
@@ -165,7 +182,9 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: Publish
-          path: Publish/linux-x64/qqbot
+          path: |
+            Publish/linux-x64/qqbot
+            Publish/windows-x64/qqbot.exe
           if-no-files-found: error
 
   prune-cache:
